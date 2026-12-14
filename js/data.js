@@ -22,6 +22,21 @@ const agg = (sfx, cols, module, by, select, where) => {
   return { sfx, cols, by, aggs, query: `select ${by}, ${aggs.join(', ')} from ${module} where ${where} group by ${by}` };
 };
 
+// Phone edits come from Motivator_Tracker, which a profile may not be able to read. If that
+// query fails, phone edits show 0 with a notice instead of the whole board failing.
+export const PHONE_EDITS_NOTICE = "Phone edits couldn't be loaded from the Motivator Tracker, so they show 0.";
+const phoneEdits = (sfx, win) => ({ ...agg(sfx, ['mob'], 'Motivator_Tracker', 'Owner', 'COUNT(id)', and(inList('Type', PHONE_EDIT_TYPES), between('Created_Time', win))), optional: PHONE_EDITS_NOTICE });
+
+// Runs grouped queries. An optional spec that fails returns no rows and adds its notice once.
+function runSpecs(runner, specs, notices) {
+  return Promise.all(specs.map(s => runner.run(`${s.query} limit 2000`).then(r => r.data, err => {
+    if (!s.optional) throw err;
+    console.warn('[ISS Scoreboard] optional query failed', s.query, err);
+    if (!notices.includes(s.optional)) notices.push(s.optional);
+    return [];
+  })));
+}
+
 export function aggregateSpecs(cal) {
   const w = cal.win;
   const attended = win => and(inList('Appointment_Status', ATT_STATUSES), between('Appointment_Date', win), `Created_Time >= '${w.created7[0]}'`);
@@ -36,7 +51,7 @@ export function aggregateSpecs(cal) {
     specs.push(agg(sfx, ['calls', 'talk'], 'Calls', 'Owner', 'COUNT(id), SUM(Call_Duration_in_seconds)', between('Created_Time', w[sfx])));
   for (const sfx of ['tdy', 'wtd', 'mtd', 'm1']) {
     specs.push(agg(sfx, ['ref'], 'Calls', 'Owner', 'COUNT(id)', and(REFERRAL, between('Created_Time', w[sfx]))));
-    specs.push(agg(sfx, ['mob'], 'Motivator_Tracker', 'Owner', 'COUNT(id)', and(inList('Type', PHONE_EDIT_TYPES), between('Created_Time', w[sfx]))));
+    specs.push(phoneEdits(sfx, w[sfx]));
   }
   return specs;
 }
@@ -64,7 +79,7 @@ export function rangeSpecs(win) {
     agg('cus', ['sen'], 'ISS_Appointments', 'Created_By', 'COUNT(id)', and(sched, inList('Seniority_Level', SENIOR_LEVELS))),
     agg('cus', ['calls', 'talk'], 'Calls', 'Owner', 'COUNT(id), SUM(Call_Duration_in_seconds)', between('Created_Time', win)),
     agg('cus', ['ref'], 'Calls', 'Owner', 'COUNT(id)', and(REFERRAL, between('Created_Time', win))),
-    agg('cus', ['mob'], 'Motivator_Tracker', 'Owner', 'COUNT(id)', and(inList('Type', PHONE_EDIT_TYPES), between('Created_Time', win))),
+    phoneEdits('cus', win),
   ];
 }
 
@@ -111,7 +126,7 @@ export function blankRep(u, cfg, monthTotal, boards = {}) {
   const id = String(u.id), group = groupOf(u.Team), board = boards[group] || null;
   const r = { id, name: u.full_name || `${u.first_name || ''} ${u.last_name || ''}`.trim(), team: u.Team || '', level, group,
     targets: resolveTargets({ id, level }, board, cfg, monthTotal), weights: board?.weights ?? cfg.weights, cap: board?.cap ?? cfg.cap,
-    confirmed: board?.confirmed ?? false, override: !!board?.overrides?.[id], overrideInfo: board?.overrides?.[id] || null, sch_days: {}, call_days: {}, days_calls_hit: 0, days_sched_hit: 0 };
+    confirmed: board?.confirmed ?? false, override: !!board?.overrides?.[id], sch_days: {}, call_days: {}, days_calls_hit: 0, days_sched_hit: 0 };
   for (const c of COLS) for (const s of SUFFIXES) r[`${c}_${s}`] = 0;
   return r;
 }
@@ -189,7 +204,7 @@ export async function loadData({ coql, getUsers, listSettings, getHolidays, now 
   const specs = aggregateSpecs(cal);
   const pastDays = cal.monthWorkingDays.filter(d => d < cal.today);
   const [aggRows, raw, dayCounts] = await Promise.all([
-    Promise.all(specs.map(s => runner.run(`${s.query} limit 2000`).then(r => r.data))),
+    runSpecs(runner, specs, notices),
     runner.all(scheduledRawQuery(cal)),
     Promise.all(pastDays.map(d => callsOnDay(runner.run, d, cal, store))),
   ]);
@@ -217,7 +232,7 @@ export async function loadData({ coql, getUsers, listSettings, getHolidays, now 
   // Custom period: totals for from..to, scored against the working days in the range up to today.
   const loadRange = async (from, to) => {
     const ws = rangeSpecs(window(from, to, cal.tz));
-    const rows = await Promise.all(ws.map(s => runner.run(`${s.query} limit 2000`).then(x => x.data)));
+    const rows = await runSpecs(runner, ws, notices);
     for (const r of reps) for (const c of COLS) r[`${c}_cus`] = 0;
     ws.forEach((s, i) => mergeAggregate(byId, s, rows[i]));
     const end = to < cal.today ? to : cal.today;
